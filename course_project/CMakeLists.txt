@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.16)
+project(sea_battle LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+add_library(ipc STATIC src/ipc.cpp)
+target_include_directories(ipc PUBLIC include)
+add_executable(server src/server.cpp src/game.cpp src/board.cpp src/stats.cpp)
+target_link_libraries(server PRIVATE ipc)
+add_executable(client src/client.cpp)
+target_link_libraries(client PRIVATE ipc)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(test_board tests/board.cpp src/board.cpp)
+    target_include_directories(test_board PRIVATE include)
+    add_test(NAME board COMMAND test_board)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME integration COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py"
+                 "$<TARGET_FILE:server>" "$<TARGET_FILE:client>")
+        set_tests_properties(integration PROPERTIES TIMEOUT 60)
+    endif()
+endif()

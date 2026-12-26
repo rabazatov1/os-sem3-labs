@@ -1,0 +1,10 @@
+build/
+cmake-build*/
+sea-data/
+*.aux
+*.log
+*.out
+*.synctex.gz
+.DS_Store
+__pycache__/
+build-cmake/
