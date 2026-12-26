@@ -1,0 +1,243 @@
+\documentclass[12pt,a4paper]{article}
+
+\usepackage{fontspec}
+\IfFontExistsTF{Times New Roman}{\setmainfont{Times New Roman}}{\setmainfont{Liberation Serif}}
+\IfFontExistsTF{Menlo}{\setmonofont{Menlo}}{\setmonofont{DejaVu Sans Mono}}
+\usepackage[russian]{babel}
+
+\setlength{\oddsidemargin}{4.6mm}
+\setlength{\evensidemargin}{4.6mm}
+\setlength{\textwidth}{165mm}
+\setlength{\topmargin}{-5.4mm}
+\setlength{\headheight}{0pt}
+\setlength{\headsep}{0pt}
+\setlength{\textheight}{250mm}
+\setlength{\footskip}{12mm}
+\setlength{\parindent}{12mm}
+\linespread{1.2}
+\sloppy
+\raggedbottom
+\newcommand{\term}[1]{{\fontsize{10}{12}\selectfont\texttt{#1}}}
+\newcommand{\codefont}{\linespread{1.0}\fontsize{10}{12}\selectfont}
+\renewcommand{\arraystretch}{1.12}
+
+\begin{document}
+\special{papersize=210mm,297mm}
+
+\begin{titlepage}
+\begin{center}
+\textbf{Московский авиационный институт\\
+(национальный исследовательский университет)}
+
+\vspace{55mm}
+
+\textbf{ОТЧЁТ\\
+по лабораторной работе № 2\\
+по дисциплине «Операционные системы»}
+
+\vspace{8mm}
+
+Тема: «Процессы и неименованные каналы»\\
+Вариант 1
+\end{center}
+
+\vspace{45mm}
+
+\begin{flushright}
+\begin{tabular}{ll}
+Выполнил: & Абазатов Роман Аленович \\
+Группа: & М8О-202БВ-25 \\
+Проверил: & преподаватель Сысоев М.А. \\
+Дата: & 10.10.2026 \\
+\end{tabular}
+\end{flushright}
+
+\vfill
+
+\begin{center}
+Москва, 2026
+\end{center}
+\end{titlepage}
+
+\section{Цель работы}
+
+Освоить создание дочернего процесса в Linux и двусторонний обмен
+данными через неименованные каналы. Проверить, как программы обрабатывают
+некорректный ввод и завершают работу при закрытии канала.
+
+\section{Постановка задачи}
+
+В варианте 1 пользователь вводит имя выходного файла, затем строки
+с произвольным числом целых значений типа \term{int}. Родительская
+программа передаёт каждую строку дочерней. Дочерняя программа вычисляет
+сумму и записывает её отдельной строкой в созданный ею файл. Родитель
+получает подтверждение по обратному каналу.
+
+\section{Архитектура решения}
+
+Модуль \term{src/parent.c} создаёт два канала до вызова \term{fork()}.
+Дочерний процесс наследует дескрипторы тех же каналов. В дочерней ветке
+\term{dup2()} перенаправляет стандартные потоки, а \term{execl()}
+загружает программу \term{child} и передаёт ей имя файла в аргументе.
+
+\begin{center}
+\begin{tabular}{rcl}
+\term{parent} & $\longrightarrow$ строка чисел $\longrightarrow$ & \term{child} (stdin) \\
+\term{parent} & $\longleftarrow$ код ответа $\longleftarrow$ & \term{child} (stdout) \\
+\term{child} & $\longrightarrow$ сумма и перевод строки $\longrightarrow$ & файл результатов
+\end{tabular}
+\end{center}
+
+Программа \term{src/child.c} открывает файл и передаёт однобайтовый
+код готовности. Диагностика идёт в \term{stderr}, поэтому сообщения
+об ошибках не попадают в канал ответов.
+
+\begin{center}
+\begin{tabular}{cll}
+\hline
+Код & Событие & Действие родителя \\
+\hline
+\term{R} & Файл открыт & Начать передачу строк \\
+\term{O} & Сумма записана & Подтвердить запись \\
+\term{E} & Ошибка ввода или записи & Сообщить об ошибке \\
+\hline
+\end{tabular}
+\end{center}
+
+После отправки строки родитель ждёт ровно один ответ. При ошибке
+в числе дочерний процесс пропускает строку и продолжает чтение. При ошибке записи
+в файл он сообщает об этом родителю и завершает работу с кодом ошибки.
+
+{\small\noindent Исходный код и файл сборки размещены в репозитории курса.\par
+\noindent\term{https://github.com/rabazatov1/os-sem3-labs/tree/main/lab\_2}\par}
+
+\newpage
+\section{Ключевые фрагменты программы}
+
+\subsection{Подключение каналов в дочернем процессе}
+
+Функция \term{start\_child} в \term{src/parent.c} подключает конец
+чтения первого канала к дескриптору 0 и конец записи второго канала
+к дескриптору 1. После дублирования исходные дескрипторы больше не нужны.
+
+{\codefont
+\begin{verbatim}
+if (dup2(to_child[0], STDIN_FILENO) == -1 ||
+    dup2(from_child[1], STDOUT_FILENO) == -1) {
+    perror("dup2");
+    _exit(127);
+}
+
+int failed = 0;
+failed |= close_fd(&to_child[0]) == -1;
+failed |= close_fd(&to_child[1]) == -1;
+failed |= close_fd(&from_child[0]) == -1;
+failed |= close_fd(&from_child[1]) == -1;
+if (failed)
+    _exit(127);
+
+execl("./build/child", "child", filename, (char *)NULL);
+perror("execl");
+_exit(127);
+\end{verbatim}
+}
+
+В родительской ветке остаются \term{to\_child[1]} и
+\term{from\_child[0]}. Когда ввод заканчивается, родитель закрывает
+конец записи. Дочерний процесс дочитывает буфер и получает конец потока.
+Если бы в дочерней ветке оставалась открытой копия конца записи,
+чтение могло бы заблокироваться, а родитель ждал бы в \term{waitpid()}.
+
+\subsection{Передача полной строки}
+
+Границы строк в потоке байтов задаёт символ перевода строки. Если
+последняя строка ввода закончилась без него, родитель дописывает его сам.
+Функция \term{write\_all} повторяет прерванную запись, а при частичной
+записи передаёт оставшиеся байты.
+
+{\codefont
+\begin{verbatim}
+while (length > 0) {
+    ssize_t written = write(fd, p, length);
+    if (written == -1) {
+        if (errno == EINTR)
+            continue;
+        return -1;
+    }
+    p += written;
+    length -= (size_t)written;
+}
+\end{verbatim}
+}
+
+Оба процесса игнорируют \term{SIGPIPE}. При закрытом читателе
+программа получает ошибку \term{write()} и может освободить ресурсы.
+Родитель проверяет статус дочернего процесса через \term{waitpid()}.
+
+\newpage
+\section{Сборка и результаты проверки}
+
+Контрольный запуск выполнен в контейнере Debian 13.7 на архитектуре
+aarch64 с GCC 14.4.0. Команды выполняются из каталога \term{lab\_2}.
+
+{\codefont
+\begin{verbatim}
+make
+printf 'sums.txt\n1 2 3\n-5 10\nabc\n2147483647 1\n4\n' |
+    ./build/parent
+cat sums.txt
+\end{verbatim}
+}
+
+\noindent Журнал ошибок и идентификаторы процессов в \term{stderr}
+
+{\codefont
+\begin{verbatim}
+[parent 34] child PID 35
+[child 35] parent PID 34, файл sums.txt
+[child 35] строка содержит не целое число
+[child 35] сумма не помещается в int
+[parent 34] child 35 завершился успешно
+\end{verbatim}
+}
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+Входная строка & Ответ & Результат \\
+\hline
+\term{1 2 3} & \term{O} & В файл записано 6 \\
+\term{-5 10} & \term{O} & В файл записано 5 \\
+\term{abc} & \term{E} & Ошибка разбора числа \\
+\term{2147483647 1} & \term{E} & Сумма превышает \term{INT\_MAX} \\
+\term{4} & \term{O} & В файл записано 4 \\
+\hline
+\end{tabular}
+\end{center}
+
+В файле \term{sums.txt} получены суммы 6, 5 и 4. Функция
+\term{sum\_line} проверяет диапазон чисел и возможность сложения.
+Строка из 150\,000 единиц без перевода строки дала сумму 150\,000.
+
+\smallskip\noindent Фрагмент отдельного запуска под \term{strace -ff} с сокращёнными аргументами
+
+{\codefont
+\begin{verbatim}
+pipe2([3, 4], 0) = 0
+pipe2([5, 6], 0) = 0
+clone(...SIGCHLD...) = 86
+dup3(3, 0, 0) = 0
+dup3(6, 1, 0) = 1
+execve("./build/child", ["child", "/tmp/out.txt"], ...) = 0
+wait4(86, [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 86
+\end{verbatim}
+}
+
+\section{Вывод}
+
+Два канала обеспечили передачу строк и подтверждений. После двух ошибок
+дочерний процесс успешно обработал следующую строку. В трассе видно, как
+\term{dup3} подключает каналы к стандартному вводу и выводу, а \term{wait4}
+возвращает родителю нулевой статус завершения дочернего процесса.
+
+\end{document}

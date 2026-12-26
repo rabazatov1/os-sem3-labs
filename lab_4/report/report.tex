@@ -1,0 +1,239 @@
+\documentclass[12pt,a4paper]{article}
+
+\usepackage{fontspec}
+\IfFontExistsTF{Times New Roman}{\setmainfont{Times New Roman}}{\setmainfont{Liberation Serif}}
+\IfFontExistsTF{Menlo}{\setmonofont{Menlo}}{\setmonofont{DejaVu Sans Mono}}
+\usepackage[russian]{babel}
+
+\setlength{\oddsidemargin}{4.6mm}
+\setlength{\evensidemargin}{4.6mm}
+\setlength{\textwidth}{165mm}
+\setlength{\topmargin}{-5.4mm}
+\setlength{\headheight}{0pt}
+\setlength{\headsep}{0pt}
+\setlength{\textheight}{250mm}
+\setlength{\footskip}{12mm}
+\setlength{\parindent}{12mm}
+\linespread{1.2}
+\sloppy
+\raggedbottom
+\newcommand{\term}[1]{{\fontsize{10}{12}\selectfont\texttt{#1}}}
+\newcommand{\codefont}{\linespread{1.0}\fontsize{10}{12}\selectfont}
+\renewcommand{\arraystretch}{1.12}
+
+\begin{document}
+\special{papersize=210mm,297mm}
+
+\begin{titlepage}
+\begin{center}
+\textbf{Московский авиационный институт\\
+(национальный исследовательский университет)}
+
+\vspace{55mm}
+
+\textbf{ОТЧЁТ\\
+по лабораторной работе № 4\\
+по дисциплине «Операционные системы»}
+
+\vspace{8mm}
+
+Тема: «Обмен данными через отображаемый файл»\\
+Вариант 1
+\end{center}
+
+\vspace{45mm}
+
+\begin{flushright}
+\begin{tabular}{ll}
+Выполнил: & Абазатов Роман Аленович \\
+Группа: & М8О-202БВ-25 \\
+Проверил: & преподаватель Сысоев М.А. \\
+Дата: & 30.10.2026 \\
+\end{tabular}
+\end{flushright}
+
+\vfill
+
+\begin{center}
+Москва, 2026
+\end{center}
+\end{titlepage}
+
+\section{Цель работы}
+
+Освоить обмен данными между процессами через файл, отображённый
+в память с помощью \term{mmap}. Согласовать чтение и запись сигналами
+и проверить поведение программы при досрочном завершении дочернего процесса.
+
+\section{Постановка задачи}
+
+В варианте 1 родительская программа получает имя выходного файла
+и строки целых чисел типа \term{int}. Дочерняя программа суммирует
+числа каждой корректной строки и записывает результат в отдельную строку
+выходного файла. Родитель должен получить ответ на каждый запрос.
+
+\section{Архитектура решения}
+
+Программа \term{src/parent.c} создаёт временный файл вызовом
+\term{mkstemp()} и удаляет его имя через \term{unlink()}. Файл остаётся
+доступен по открытому дескриптору. Родитель снимает флаг \term{FD\_CLOEXEC},
+чтобы дескриптор сохранился после запуска \term{child} через \term{execl()}.
+Дочерняя программа получает в аргументах имя файла результатов,
+номер дескриптора и PID родителя.
+
+\subsection{Общая область памяти}
+
+Структура \term{shared\_data} из \term{include/shared.h} содержит заголовок
+и массив переменной длины. Родитель держит заголовок отображённым
+на протяжении всего обмена. Для передачи строки он дополнительно отображает
+файл целиком. Оба процесса используют режим \term{MAP\_SHARED}.
+
+{\codefont
+\begin{verbatim}
+typedef struct {
+    size_t length;
+    _Atomic int state;
+    char line[];
+} shared_data;
+\end{verbatim}
+}
+
+\begin{center}
+\begin{tabular}{ll}
+\hline
+Состояние & Значение для участников обмена \\
+\hline
+\term{STATE\_REQUEST} & Родитель подготовил новую строку \\
+\term{STATE\_OK} & Дочерний процесс записал сумму \\
+\term{STATE\_INVALID} & Строка отклонена, можно передать следующую \\
+\term{STATE\_IO\_ERROR} & Ошибка записи или повреждение запроса \\
+\term{STATE\_STOP} & Родитель завершает обмен \\
+\hline
+\end{tabular}
+\end{center}
+
+{\small\noindent Исходный код и файл сборки размещены в репозитории курса.\par
+\noindent\term{https://github.com/rabazatov1/os-sem3-labs/tree/main/lab\_4}\par}
+
+\newpage
+\section{Передача запроса и синхронизация}
+
+Перед \term{fork()} родитель блокирует сигналы \term{SIGUSR1},
+\term{SIGUSR2} и \term{SIGCHLD}. Процессы получают их через
+\term{sigwait()}. Если заблокированный сигнал пришёл до вызова
+\term{sigwait()}, процесс получит его при вызове этой функции. Открыв файл результатов,
+дочерний процесс подтверждает готовность сигналом \term{SIGUSR2}.
+
+\subsection{Публикация строки}
+
+Функция \term{send\_line} проверяет размер запроса. Она выделяет место
+для заголовка, текста и завершающего нулевого байта.
+
+{\codefont
+\begin{verbatim}
+size_t bytes = sizeof(shared_data) + length + 1;
+if (ftruncate(fd, (off_t)bytes) == -1) {
+    perror("ftruncate");
+    return -1;
+}
+shared_data *data = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                         MAP_SHARED, fd, 0);
+if (data == MAP_FAILED) {
+    perror("mmap");
+    return -1;
+}
+data->length = length;
+memcpy(data->line, line, length);
+data->line[length] = '\0';
+atomic_store_explicit(&data->state, STATE_REQUEST, memory_order_release);
+if (munmap(data, bytes) == -1) {
+    perror("munmap");
+    return -1;
+}
+if (kill(child, SIGUSR1) == -1) {
+    perror("kill(SIGUSR1)");
+    return -1;
+}
+\end{verbatim}
+}
+
+\subsection{Чтение и ответ}
+
+После \term{SIGUSR1} дочерняя программа узнаёт размер файла через
+\term{fstat()}, создаёт отображение и читает состояние с порядком
+\term{acquire}. Если чтение вернуло состояние запроса, записанное с порядком
+\term{release}, дочернему процессу видны длина и текст строки. Для обмена через \term{MAP\_SHARED}
+не требуется записывать страницы на диск вызовом \term{msync()}.
+
+Проверив длину и нулевой байт, программа вычисляет сумму, записывает
+результат и меняет состояние. Она снимает отображение до отправки
+\term{SIGUSR2}. Только после ответа родитель может изменить размер
+файла для следующей строки.
+
+\newpage
+\section{Сборка и результаты проверки}
+
+Контрольный запуск выполнен из каталога \term{lab\_4} в контейнере
+Debian 13.7 на архитектуре aarch64 с GCC 14.4.0.
+
+{\codefont
+\begin{verbatim}
+make
+printf 'sums.txt\n1 2 3\n-5 10\nabc\n2147483647 1\n4\n' |
+    ./build/parent
+cat sums.txt
+\end{verbatim}
+}
+
+\noindent Журнал ошибок и идентификаторы процессов в \term{stderr}
+
+{\codefont
+\begin{verbatim}
+[parent 93] child PID 94
+[child 94] parent PID 93, файл sums.txt
+[child 94] строка содержит не целое число
+[child 94] сумма не помещается в int
+[parent 93] child 94 завершился успешно
+\end{verbatim}
+}
+
+В файле \term{sums.txt} получены суммы 6, 5 и 4. Программа пропустила
+строку с буквами и строку с переполнением, затем записала последнюю
+сумму. Отдельная строка из 150\,000 единиц без перевода строки в конце
+дала результат 150\,000.
+
+\subsection{Проверка протокола обмена}
+
+В отдельной трассе \term{strace -ff} родитель имеет PID 80, дочерний
+процесс имеет PID 81. Ниже приведены вызовы для одного запроса и
+завершения работы. Длинные аргументы сокращены.
+
+{\codefont
+\begin{verbatim}
+parent: ftruncate(3, 23) = 0
+parent: mmap(NULL, 23, PROT_READ|PROT_WRITE, MAP_SHARED, 3, 0) = ...
+parent: kill(81, SIGUSR1) = 0
+child:  mmap(NULL, 23, PROT_READ|PROT_WRITE, MAP_SHARED, 3, 0) = ...
+child:  kill(80, SIGUSR2) = 0
+parent: rt_sigtimedwait([USR2 CHLD], ...) = 12 (SIGUSR2)
+parent: wait4(81, [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 81
+\end{verbatim}
+}
+
+Оба процесса отобразили 23 байта одного файла через дескриптор 3.
+После последнего запроса родитель устанавливает \term{STATE\_STOP},
+посылает \term{SIGUSR1} и получает статус через \term{waitpid()}.
+В трассе этому ожиданию соответствует \term{wait4}.
+
+При проверке отказов рассмотрены ошибки открытия и записи файла,
+ошибка запуска \term{child} и принудительное завершение дочернего процесса.
+В последнем случае родитель получил \term{SIGCHLD} и завершился
+с ошибкой без зависания в ожидании ответа.
+
+\section{Вывод}
+
+Общее отображение позволило передавать строки переменной длины.
+Сигналы согласовали доступ к файлу, а ожидание \term{SIGCHLD}
+позволило обнаружить досрочное завершение дочернего процесса.
+
+\end{document}
